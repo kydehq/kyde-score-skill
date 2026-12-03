@@ -19,7 +19,10 @@ why; only your human can release it (by mail or dashboard).
 
 At session start the hook adds a line to your context that starts with
 `Kyde plugin:`. It names `session_id`, `agent`, and either `key from ...`
-(active) or `no key` with a `key_file` path. Use those values below. If
+(active) or `no key` with a `key_file` path. `Kyde plugin: quiet` means
+Claude Code's own telemetry already reports this session under the agent
+it names: nothing to set up here, answer score questions for that agent.
+Use those values below. If
 there is no such line at all, the plugin's hooks are not running in this
 environment: say so plainly (see "What Kyde cannot see") and stop; do not
 claim anything is set up.
@@ -157,3 +160,9 @@ Say this honestly whenever it matters:
   example the pages a web search reads) is not.
 - Claude Code (terminal, IDE, Code tab) is not covered by this plugin;
   it has its own one-line setup: `curl -fsSL https://score.kyde.com/install.sh | sh`.
+  Claude Code still loads this plugin when it comes from the claude.ai
+  account, even if settings.json disables it. With Claude Code's own
+  telemetry to Kyde on, the hook stays quiet ("already reported by
+  Claude Code's telemetry as agent ...") so a session counts once. If a
+  user sees the same session as two agents, one of them "cowork", the
+  plugin is out of date: update it.

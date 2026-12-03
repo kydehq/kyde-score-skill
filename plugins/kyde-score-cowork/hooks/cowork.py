@@ -19,6 +19,13 @@ One file, every event, told apart by hook_event_name on stdin:
   then hook.py's warning, if any.
 - Stop / SessionEnd: flush the buffer.
 
+Claude Code with its own telemetry to Kyde (settings.json from `npx
+@kyde/score init` or llms.txt): Claude Code also loads this plugin when
+it comes from the claude.ai account, even if settings.json disables it.
+Then the hook stays quiet apart from the SessionStart line, because the
+telemetry already reports every call and the warn-hook from init already
+warns. Otherwise one session became two agents (KYDE-538).
+
 What leaves the machine: tool name, success, duration, session id, task
 id, sequence number, time. Never inputs, outputs, prompts or paths.
 
@@ -109,6 +116,20 @@ def resolve_key():
     return None, None
 
 
+def telemetry_to_kyde():
+    """The service name Claude Code's own OTel export reports this session
+    under, when that export is on and goes to Kyde; else None."""
+    env = os.environ
+    on = (env.get("CLAUDE_CODE_ENABLE_TELEMETRY") or "").strip().lower()
+    if on in ("", "0", "false", "no"):
+        return None
+    if "otlp" not in (env.get("OTEL_LOGS_EXPORTER") or "").lower():
+        return None
+    if not _from_headers(env.get("OTEL_EXPORTER_OTLP_HEADERS")):
+        return None
+    return (env.get("OTEL_SERVICE_NAME") or "").strip() or "claude-code"
+
+
 def agent_name():
     name = (_option("agent_name") or os.environ.get("KYDE_AGENT_NAME")
             or str(_saved().get("agent_name") or "") or DEFAULT_AGENT)
@@ -149,7 +170,8 @@ def _save(path, state):
 
 def _prune(now):
     cache = os.path.dirname(_state_path(""))
-    for path in glob.glob(os.path.join(cache, "cowork-*.json")):
+    for path in (glob.glob(os.path.join(cache, "cowork-*.json"))
+                 + glob.glob(os.path.join(cache, "cowork-*.json.lock"))):
         try:
             if now - os.path.getmtime(path) > KEEP_S:
                 os.remove(path)
@@ -190,8 +212,11 @@ def make_record(state, data, event, now):
 
 
 def payload(name, records):
+    # kyde.source: the server keeps one agent per session and lets
+    # Claude Code's own telemetry win over this hook (KYDE-538)
     return {"resourceLogs": [{
-        "resource": {"attributes": [_attr("service.name", name)]},
+        "resource": {"attributes": [_attr("service.name", name),
+                                    _attr("kyde.source", "hook")]},
         "scopeLogs": [{"logRecords": records}]}]}
 
 
@@ -264,13 +289,58 @@ def session_status(key, where, name, sid):
                                    "additionalContext": ctx}}
 
 
+def quiet_status(otel_name, sid):
+    human = (f"Kyde: this session is already reported by Claude Code's "
+             f"telemetry as agent '{otel_name}'. The plugin stays quiet.")
+    ctx = (f"Kyde plugin: quiet. session_id={sid}. Claude Code's own "
+           f"OpenTelemetry export reports this session to Kyde Score as "
+           f"agent '{otel_name}', so the plugin does not report it a "
+           "second time.")
+    return {"systemMessage": human,
+            "hookSpecificOutput": {"hookEventName": "SessionStart",
+                                   "additionalContext": ctx}}
+
+
+@contextlib.contextmanager
+def _locked(path):
+    """One hook process at a time per session. Claude Code runs the hooks
+    of parallel tool calls at once; without the lock two processes read
+    the same buffer, both send it, and seq numbers repeat (KYDE-538)."""
+    try:
+        import fcntl
+    except ImportError:  # Windows: no lock, as before
+        yield
+        return
+    with open(path + ".lock", "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def main(data):
     event = data.get("hook_event_name") or "PostToolUse"
     sid = _safe(data.get("session_id"))
+    otel = telemetry_to_kyde()
+    if otel:
+        return quiet_status(otel, sid) if event == "SessionStart" else None
+    now = time.time()  # before the lock: waiting is not the tool's time
+    path = _state_path(sid)
+    with _locked(path):
+        out = _main(data, event, sid, path, now)
+    if event in ("PostToolUse", "PostToolUseFailure") and out == "warn":
+        # outside the lock: the warn-hook may wait on the network
+        key, _ = resolve_key()
+        out = warn(key, agent_name(), "PostToolUse", sid)
+        if out and "hookSpecificOutput" in out:
+            out["hookSpecificOutput"]["hookEventName"] = event
+    return out
+
+
+def _main(data, event, sid, path, now):
     key, where = resolve_key()
     name = agent_name()
-    now = time.time()
-    path = _state_path(sid)
     state = _load(path)
     if not state:
         _prune(now)
@@ -295,9 +365,7 @@ def main(data):
     elif event in ("PostToolUse", "PostToolUseFailure"):
         state.setdefault("buffer", []).append(make_record(state, data, event, now))
         flush(state, key, name, now)
-        out = warn(key, name, "PostToolUse", sid)
-        if out and "hookSpecificOutput" in out:
-            out["hookSpecificOutput"]["hookEventName"] = event
+        out = "warn"
     elif event in ("Stop", "SessionEnd"):
         flush(state, key, name, now, force=True)
 

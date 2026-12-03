@@ -1,6 +1,6 @@
 {
   "name": "kyde-score-cowork",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Kyde Score for Claude Desktop / Cowork tasks: reports each tool call (tool name, success, duration, session; never content) to score.kyde.com, warns the agent when its behavior deviates from its baseline, holds a call outside the human-confirmed contract (Pro and up), and answers 'How is my Kyde score?'.",
   "author": {
     "name": "Kyde",
