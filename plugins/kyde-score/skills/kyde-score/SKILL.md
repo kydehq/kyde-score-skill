@@ -358,6 +358,19 @@ reads files, runs shell commands"), and flags an outbound action (send,
 pay, delete, publish) the purpose doesn't mention. Your human can change
 name and purpose; after that, your suggestion is no longer applied.
 
+If your human needs the record for an audit, ask them who is accountable
+for the agent and who monitors it, and for their control ID, then store
+them (never invent names):
+
+```bash
+curl -s -X PUT https://score.kyde.com/score/v0/agents/<SERVICE_NAME>/oversight \
+  -H "x-kyde-key: <KEY>" -H 'content-type: application/json' \
+  -d '{"accountable":"Jane Doe <jane@example.com>","monitor":"Ops team <ops@example.com>","control_id":"RACM-AI-07"}'
+```
+
+(or the MCP tool `set_oversight`). Every finding of the agent then carries
+the control ID, and each approval records who gave it.
+
 Scoring starts automatically once 30 runs (a run is one task) are seen
 over at least 3 days (`"status": "scored"`, with `score` and `band`).
 There is nothing to configure for that; just tell the human scores appear
