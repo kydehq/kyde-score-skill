@@ -369,7 +369,9 @@ curl -s -X PUT https://score.kyde.com/score/v0/agents/<SERVICE_NAME>/oversight \
 ```
 
 (or the MCP tool `set_oversight`). Every finding of the agent then carries
-the control ID, and each approval records who gave it.
+the control ID, and each approval records who gave it. For the auditor,
+`GET /score/v0/agents/<SERVICE_NAME>/oscal?since=2026-12-01` exports the
+period as OSCAL assessment results.
 
 Scoring starts automatically once 30 runs (a run is one task) are seen
 over at least 3 days (`"status": "scored"`, with `score` and `band`).
