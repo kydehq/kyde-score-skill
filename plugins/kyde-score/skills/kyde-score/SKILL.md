@@ -434,7 +434,7 @@ real alarm — real alarms carry an `alarm_id`.
 
 Every key starts on the free plan (`get_scores` carries `plan` at the
 top level): one instant alert mail per calendar month, the rest waits
-for the Monday weekly review. When that one mail is used up, the agent's
+for the Friday weekly review. When that one mail is used up, the agent's
 entry carries a `notices` item of type `alert_held` — tell your human
 that an alert is waiting in the weekly review (webhooks and this API
 saw every alarm immediately; only mail waits). Upgrading to paid is the
