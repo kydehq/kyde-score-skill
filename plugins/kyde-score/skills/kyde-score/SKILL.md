@@ -124,7 +124,9 @@ retention expires, so just create a new key).
 If the key is poll-only, tell the human explicitly: "band changes reach
 nobody until a webhook is added" and offer to add one later via
 `PATCH /score/v0/keys` (header `x-kyde-key`, body `{"webhook_url": …}`)
-or the MCP `set_webhook` tool. Webhook POSTs fire once when a service's
+or the MCP `set_webhook` tool, while the key is unclaimed. Once a human
+claimed the key, only they set the webhook, in the dashboard (Settings);
+the key API and MCP refuse it. Webhook POSTs fire once when a service's
 first data arrives (`first_data` — the signal that the integration
 works), on a runaway loop while an agent is still learning (`loop`;
 once scored, loops drive the score and band instead), on band changes
@@ -404,7 +406,7 @@ claude mcp add --transport http kyde-score https://score.kyde.com/mcp \
 
 Tools: `get_scores` (check drift, including your own, mid-session),
 `set_webhook`, `create_key`, `claim_key` (attach the human's email, see
-Step 1b; on a claimed key, rebaseline/webhook-change/revoke become
+Step 1b; on a claimed key, rebaseline, the webhook and revoke become
 human-only dashboard actions), `verify_agent` (challenge a foreign
 agent's Shine ID before delegating — see the section below),
 `rebaseline` (forget one agent's baseline,
