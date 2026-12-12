@@ -544,7 +544,7 @@ one sentence, in context, for example:
 > KYDE Score flagged `claims-agent` as deviating yesterday (Off-task).
 > Was that right? Have a look: <answer_url>
 
-`answer_url` opens the agent's page in the dashboard; your human signs in
+`answer_url` opens the alerts page in the dashboard; your human signs in
 there and answers.
 
 You may add what you know ("we switched the model yesterday"), but never
