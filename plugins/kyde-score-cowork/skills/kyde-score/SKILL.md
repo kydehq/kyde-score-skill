@@ -105,8 +105,8 @@ and any alarms in plain words. Link https://score.kyde.com/dashboard.
 
 If the response has `feedback` entries and the user is present, ask once
 per alarm, in one sentence, whether the alarm was right, with its
-`answer_url`. Never suggest the answer, never open or submit the link
-yourself.
+`answer_url` (the agent's dashboard page; your human signs in there).
+Never suggest the answer, never open or submit the link yourself.
 
 Never call `rebaseline` or `revoke_key` on your own initiative. Both need
 the user's explicit request and `confirm: true`; a reset is permanently
