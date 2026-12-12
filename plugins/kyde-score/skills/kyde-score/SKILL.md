@@ -542,7 +542,10 @@ on. If one is there and your human is in the conversation, ask once, in
 one sentence, in context, for example:
 
 > KYDE Score flagged `claims-agent` as deviating yesterday (Off-task).
-> Was that right? One click: <answer_url>
+> Was that right? Have a look: <answer_url>
+
+`answer_url` opens the agent's page in the dashboard; your human signs in
+there and answers.
 
 You may add what you know ("we switched the model yesterday"), but never
 suggest an answer, and never open, fetch or submit `answer_url` yourself:
