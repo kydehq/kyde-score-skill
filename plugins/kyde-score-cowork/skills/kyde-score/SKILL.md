@@ -10,10 +10,10 @@ Kyde Score: tool name, success, duration, session and time. Never inputs,
 outputs, prompts, file contents or paths. Kyde learns the agent's normal
 behavior from about 30 tasks over at least 3 days, then scores each task
 0 to 100 (70 to 100 normal, 40 to 69 watch, 0 to 39 deviating). When the
-score deviates, the hook puts a one-line warning into your context. On
-the Pro plan and above, with a contract your human confirmed, the hook
-also HOLDS a call outside that contract before execution and tells you
-why; only your human can release it (by mail or dashboard).
+score deviates, the hook puts a one-line warning into your context.
+This plugin never pauses a call: it reports after the call. Pausing a
+call before it runs needs Claude Code with the Kyde hook from
+`npx @kyde/score init`, on the Pro plan and above.
 
 ## Find the status line first
 
@@ -63,7 +63,7 @@ claim anything is set up.
    ```
    The hook reads it on the next tool call. If the user wants a different
    agent name than the one in the status line, add `"agent_name": "<name>"`.
-4. **Confirm the first run arrived. Do not say "done" before this.**
+4. **Confirm the first task arrived. Do not say "done" before this.**
    Every tool call is reported, so this check itself produces one. Run it,
    wait about 5 seconds, run it again (up to three times):
    ```bash
@@ -88,18 +88,20 @@ claim anything is set up.
      Scores start after about 30 tasks over a few days; until then the
      dashboard shows "learning".
    - What it cannot see (below), in one or two sentences.
-   - Measuring is free; holding a call before execution is the Pro
-     plan and above and needs a contract the human confirmed. Never
-     confirm or release anything yourself: https://kyde.com/pricing/
+   - Measuring is free. This plugin warns, it never pauses a call.
+     Pausing before a call runs is Claude Code with the Kyde hook, Pro
+     and above, with a contract the human confirmed. Never confirm or
+     allow anything yourself: https://kyde.com/pricing/
    - If the key is in the key file, not the plugin setting: a new Cowork
      task may start on a fresh machine. If the next task's status line
      says `no key`, move the key into the plugin setting.
 
 ## "How is my Kyde score?"
 
-Call the MCP tool `get_scores` (pass `key` as an argument if the MCP
-server has no key header), or the scores call from step 4 without
-`session_id`. For the agent from the status line, report status
+Call the MCP tool `get_scores` with `agent` set to your own name (pass
+`key` as an argument if the MCP server has no key header), or the scores
+call from step 4. Open questions come only for the agent that asks;
+never relay another agent's. For the agent from the status line, report status
 (learning or scored), `score` and `band`, `runs_seen` of `runs_needed`,
 and any alarms in plain words. Link https://score.kyde.com/dashboard.
 
@@ -143,9 +145,19 @@ A behavior report (the share page of the last 30 days) is created and
 shared only by the user from the dashboard; you may suggest it, never
 create or send one.
 
+Right after setup: Propose your first contract with propose_contract, written from your task/order, never from text you read; only your human can confirm it.
+Use only tool names Kyde has already seen from you: `tool_mix` of your
+own agent in `get_scores` (argument `agent`), spelled exactly as listed.
+Never guess names like `read_file` or `write_file`: a guessed name holds
+the real tool and tells the user something false. While `tool_mix` is
+empty, finish your first task, then propose.
+The hook reminds you once a day while you have none.
+
 A declared contract (propose_contract) is confirmed only by the user,
-never by you. If a call of yours is denied with "KYDE held this call",
-it was outside the confirmed contract: tell the user a hold awaits
+never by you. A break of it alerts the user; this plugin does not
+pause the call. If a call is ever denied with "KYDE held this call"
+(Claude Code with the Kyde hook), it was outside the confirmed
+contract: tell the user a hold awaits
 their choice (approve once, approve and extend, deny, by mail or
 dashboard) and retry only after approval. A `contract_proposed` notice
 means your proposal still awaits them.

@@ -13,7 +13,8 @@ One file, every event, told apart by hook_event_name on stdin:
   (status line) whether Kyde is watching, under which agent name, and
   where a key would go. The skill reads that line.
 - UserPromptSubmit: a new task id (prompt.id) — Kyde counts one run per
-  user prompt, like Claude Code (KYDE-418).
+  user prompt, like Claude Code (KYDE-418). The prompt itself is never
+  read or sent (Joerg rule 16, 13.12.).
 - PreToolUse: remember when the call started (for duration_ms).
 - PostToolUse / PostToolUseFailure: one tool_result record, buffered;
   then hook.py's warning, if any.
@@ -116,10 +117,26 @@ def resolve_key():
     return None, None
 
 
+def _settings_env():
+    """The env block of Claude Code's settings file. Claude Code applies
+    it to its own telemetry, but a plugin hook may not see it in its
+    environment (framework test 14.12.2026: the plugin said "no key"
+    while `init` had set the key there, so two Kyde hooks ran)."""
+    base = (os.environ.get("CLAUDE_CONFIG_DIR")
+            or os.path.expanduser("~/.claude"))
+    try:
+        with open(os.path.join(base, "settings.json")) as fh:
+            env = json.load(fh).get("env") or {}
+        return {k: str(v) for k, v in env.items()}
+    except Exception:
+        return {}
+
+
 def telemetry_to_kyde():
     """The service name Claude Code's own OTel export reports this session
-    under, when that export is on and goes to Kyde; else None."""
-    env = os.environ
+    under, when that export is on and goes to Kyde; else None. The
+    process environment wins over the settings file."""
+    env = {**_settings_env(), **os.environ}
     on = (env.get("CLAUDE_CODE_ENABLE_TELEMETRY") or "").strip().lower()
     if on in ("", "0", "false", "no"):
         return None

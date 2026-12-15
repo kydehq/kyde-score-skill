@@ -82,9 +82,15 @@ import os
 import sys
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 
 THROTTLE_S = 30.0   # at most one scores call per agent per this window
+# Until the service names this session's agent, the hook asks on every
+# call, at most this many times (framework test 14.12.2026: the first
+# OTel record lands seconds after the first call, so a 30 s wait left
+# the session unattributed and nothing was ever held)
+UNCONFIRMED_ASKS = 20
 REMIND_S = 600.0    # repeat an unchanged warning / ask after this long
 KEEP_S = 7 * 86400  # per-session state files older than this are removed
 STALE_SCORE_S = 86400  # a score whose last run is older than this is not
@@ -127,6 +133,13 @@ def _endpoint():
             or "https://score.kyde.com")
 
 
+def _launch_name():
+    """The agent name this process was started with, or None. Unlike the
+    fallback, never the settings file and never the literal default."""
+    return ((os.environ.get("KYDE_AGENT") or "").strip()
+            or (os.environ.get("OTEL_SERVICE_NAME") or "").strip() or None)
+
+
 def _fallback_name():
     return (os.environ.get("OTEL_SERVICE_NAME")
             or _settings_env().get("OTEL_SERVICE_NAME")
@@ -139,14 +152,21 @@ def _safe(session_id):
                    if c.isalnum() or c in "-_")[:80]
 
 
-def _scores(endpoint, key, session_id=""):
+def _scores(endpoint, key, session_id="", agent=""):
+    """With a session id the service names this session's agent itself;
+    without one the launch name says whose open questions to send. The
+    service sends open questions only for that one agent (Joerg 13.12.)."""
     path = os.environ.get("KYDE_HOOK_SCORES_FILE")
     if path:
         with open(path) as fh:
             return json.load(fh)
     url = endpoint.rstrip("/") + "/score/v0/scores"
-    if session_id:
-        url += "?" + urllib.parse.urlencode({"session_id": session_id})
+    # hook=2: this hook never reads what the person types, so the
+    # service may send it the open questions (older ones get none)
+    query = {"session_id": session_id, "hook": "2"} if session_id else (
+        {"agent": agent} if agent else {})
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
     req = urllib.request.Request(url, headers={"x-kyde-key": key})
     with urllib.request.urlopen(req, timeout=3) as resp:
         return json.load(resp)
@@ -192,14 +212,14 @@ def message(snap):
     """The context line for the agent, or None while everything is normal."""
     parts = []
     if snap.get("band") in ("watch", "deviating"):
-        parts.append(f"score {snap.get('score')} ({snap['band']}) — your "
+        parts.append(f"score {snap.get('score')} ({snap['band']}): your "
                      "behavior deviates from this agent's baseline")
     if snap.get("loop_calls"):
         parts.append("a loop alarm is on record "
                      f"({snap['loop_calls']}x the same call in a row)")
     if not parts:
         return None
-    return ("KYDE Score: " + "; ".join(parts) + ". Pause and check with "
+    return ("Kyde Score: " + "; ".join(parts) + ". Pause and check with "
             "your human before continuing. Details: "
             "https://score.kyde.com/dashboard")
 
@@ -345,15 +365,57 @@ def raw_amounts(tool_input, depth=0):
     return out
 
 
+# Input fields that never change what a call does. Claude writes a new
+# description for every Bash call, so hashing it made five identical
+# `cat notes.md` five different calls (t4r re-check 14.12.2026).
+DIGEST_SKIP = frozenset({"description", "timeout", "run_in_background"})
+
+
+def args_digest(tool_name, tool_input, salt):
+    """kyde.args.digest for the loop alarm: two calls with the same tool
+    and the same effect get the same digest. Only the fields that decide
+    the effect count (DIGEST_SKIP leaves out the rest). Salted on this
+    machine like the recipients, so the input never leaves it and can't
+    be looked up (framework test 14.12.2026: without it no loop ever
+    alarmed)."""
+    if isinstance(tool_input, dict):
+        tool_input = {k: v for k, v in tool_input.items()
+                      if k not in DIGEST_SKIP}
+    try:
+        raw = json.dumps(tool_input, sort_keys=True, default=str)
+    except Exception:
+        raw = repr(tool_input)
+    return hashlib.sha256(
+        f"{salt}|{tool_name}|{raw}".encode()).hexdigest()
+
+
+def _detach():
+    """In a forked child: leave the hook's process group and let go of
+    its stdin, stdout and stderr. Claude Code reads the hook's output
+    until every writer closed the pipe, so a child that kept them made
+    every call wait for its request (Gemini 15.12., 2.09 s on a slow
+    line)."""
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    fd = os.open(os.devnull, os.O_RDWR)
+    for d in (0, 1, 2):
+        os.dup2(fd, d)
+    if fd > 2:
+        os.close(fd)
+
+
 def send_entities(endpoint, key, session_id, tool_name, tool_input):
     """Hash and send in a forked child: the call never waits for it."""
     if not (session_id and tool_name and isinstance(tool_input, dict)):
         return
-    ents = entity_hashes(tool_input, _salt())
-    if not ents:
-        return
+    salt = _salt()
+    ents = entity_hashes(tool_input, salt)
     body = json.dumps({"session_id": session_id, "tool_name": tool_name,
-                       "entities": ents}).encode()
+                       "entities": ents,
+                       "args_digest": args_digest(tool_name, tool_input,
+                                                  salt)}).encode()
     out = os.environ.get("KYDE_HOOK_ENTITIES_FILE")  # test seam
     if out:
         with open(out, "w") as fh:
@@ -362,6 +424,8 @@ def send_entities(endpoint, key, session_id, tool_name, tool_input):
     if hasattr(os, "fork") and os.fork() != 0:
         return  # parent: back to the agent
     try:
+        if hasattr(os, "fork"):
+            _detach()
         req = urllib.request.Request(
             endpoint.rstrip("/") + "/score/v0/entities", data=body,
             headers={"x-kyde-key": key, "content-type": "application/json"})
@@ -472,6 +536,8 @@ def _report_hold(endpoint, key, name, session_id, tool_name, entities,
     if hasattr(os, "fork") and os.fork() != 0:
         return
     try:
+        if hasattr(os, "fork"):
+            _detach()
         req = urllib.request.Request(
             endpoint.rstrip("/") + "/score/v0/holds", data=body,
             headers={"x-kyde-key": key, "content-type": "application/json"})
@@ -498,7 +564,8 @@ def maybe_hold(endpoint, key, state, session_id, tool_name, tool_input):
     reason = hold_decision(doc, tool_name, ents, amounts)
     if reason is None:
         return None
-    name = state.get("agent") or _fallback_name()
+    name = (state.get("hold_agent") or state.get("agent")
+            or _fallback_name())
     try:
         approved = _approved(endpoint, key, name, tool_name, ents)
     except Exception:
@@ -506,6 +573,8 @@ def maybe_hold(endpoint, key, state, session_id, tool_name, tool_input):
         # the paid path — holding is the guarantee, retrying is cheap)
         approved = False
     if approved:
+        if state.get("held_tool") == tool_name:
+            state.pop("held_tool", None)  # decided: allowed
         return None
     try:
         _report_hold(endpoint, key, name, session_id, tool_name, ents,
@@ -513,8 +582,96 @@ def maybe_hold(endpoint, key, state, session_id, tool_name, tool_input):
     except Exception:
         pass
     return ("KYDE held this call before execution: " + reason + ". Your "
-            "human decides by mail or dashboard (approve once, approve "
-            "and extend the contract, or deny); retry after approval.")
+            "human decides in the dashboard, via the link Kyde showed them "
+            "or by mail. Don't answer for them; retry after approval.")
+
+
+def _agent_page(endpoint, name, anchor):
+    return (endpoint.rstrip("/") + "/dashboard/agent?a="
+            + urllib.parse.quote(name or "", safe="") + "#" + anchor)
+
+
+def hold_question(endpoint, name, tool_name):
+    """The sentence the person sees when a call is paused (journeys
+    spec, 12.12.): plain words and where to decide. Shown to the person
+    only (systemMessage), never put into the agent's context."""
+    url = _agent_page(endpoint, name, "needs")
+    return ("Kyde paused " + tool_name + " for " + (name or "this agent")
+            + ". It is outside the contract. Decide here: " + url)
+
+
+def next_ask(state, take=False):
+    """The first open question not shown yet, or None. With take, mark
+    it (and any pause already named at the stop) as shown."""
+    shown = state.get("asks_shown") or []
+    for ask in state.get("asks") or []:
+        if ask["id"] in shown:
+            continue
+        held = state.get("held_tool")
+        if (ask.get("kind") == "hold" and held
+                and (" " + held + " ") in ask["text"]):
+            if take:
+                shown.append(ask["id"])
+            continue
+        if take:
+            shown.append(ask["id"])
+            state["asks_shown"] = shown[-50:]
+        return ask
+    if take:
+        state["asks_shown"] = shown[-50:]
+    return None
+
+
+def ask_output(event_name, ask):
+    """One open notice for the person: the sentence with its link goes
+    to the person (systemMessage); the agent only learns that something
+    waits for its human and must not answer it."""
+    note = ("Kyde showed your human a notice (" + ask.get("kind", "")
+            + ") that waits for their decision in the dashboard. Don't "
+            "answer it for them and don't open its link; carry on with "
+            "what doesn't depend on it.")
+    return {"systemMessage": ask["text"],
+            "hookSpecificOutput": {"hookEventName": event_name,
+                                   "additionalContext": note}}
+
+
+def contract_nudge(name):
+    """Joerg 13.12.: an agent without a contract proposes its own first
+    one. Goes into the agent's context; the human still confirms."""
+    return ("Kyde: no contract yet for " + name + ". Propose one with "
+            "propose_contract from your task, with the tool names in "
+            "tool_mix; only your human can confirm it.")
+
+
+def nudge_due(cache, name, now):
+    """True once per agent and day, across sessions; marks the day."""
+    path = os.path.join(cache, "hook-nudged.json")
+    try:
+        with open(path) as fh:
+            seen = json.load(fh)
+    except Exception:
+        seen = {}
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    if seen.get(name) == day:
+        return False
+    seen = {k: v for k, v in seen.items() if v == day}
+    seen[name] = day
+    save_state(path, seen)
+    return True
+
+
+def save_state(path, state):
+    """Gemini code check M4: write to a temp file next to it, then swap
+    it in, so two tool calls at once or a killed hook never leave a half
+    written state file (shown questions would be asked again)."""
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def _prune(cache, now):
@@ -531,11 +688,6 @@ def main(event_name, session_id="", tool_name="", tool_input=None):
     key = _key()
     if not key:
         return
-    if event_name == "PreToolUse":
-        try:
-            send_entities(endpoint, key, session_id, tool_name, tool_input)
-        except Exception:
-            pass
     sid = _safe(session_id)
     cache = os.path.join(os.environ.get("XDG_CACHE_HOME")
                          or os.path.expanduser("~/.cache"), "kyde")
@@ -551,9 +703,14 @@ def main(event_name, session_id="", tool_name="", tool_input=None):
             _prune(cache, time.time())  # a new session: tidy old ones
     now = time.time()
     changed = False
-    if now - state.get("checked", 0) >= THROTTLE_S:
+    unconfirmed = (sid and not state.get("agent_confirmed")
+                   and state.get("asks_unconfirmed", 0) < UNCONFIRMED_ASKS)
+    if now - state.get("checked", 0) >= THROTTLE_S or unconfirmed:
         state["checked"] = now
-        scores = _scores(endpoint, key, sid)
+        if unconfirmed:
+            state["asks_unconfirmed"] = state.get("asks_unconfirmed", 0) + 1
+        scores = _scores(endpoint, key, sid, "" if sid else (
+            state.get("agent") or _fallback_name()))
         if scores.get("session_service_name"):
             # the service attributed this session's calls to an agent:
             # the one positive source of "who is this session".
@@ -580,6 +737,25 @@ def main(event_name, session_id="", tool_name="", tool_input=None):
         changed = any(seen[k] != state.get(k)
                       for k in ("band", "alarms_total"))
         state.update(seen)
+        # none | proposed | confirmed | declined (server, read-only)
+        state["contract_state"] = (agent or {}).get("contract_state")
+        # the agent picked under the attribution rules above (KYDE-518)
+        state["contract_agent"] = (agent or {}).get("service_name")
+        # the open questions for the person (score side words), most
+        # urgent first; an older service sends only "ask"
+        asks = (agent or {}).get("asks") or (
+            [(agent or {}).get("ask")] if (agent or {}).get("ask") else [])
+        state["asks"] = [{k: q.get(k) for k in ("id", "kind", "text", "url")}
+                         for q in asks if isinstance(q, dict)
+                         and q.get("id") and q.get("text")][:10]
+        # ultrareview 13.12. part 1 #7: the pause the person was told
+        # about is decided once the service no longer lists it; the next
+        # pause of the same tool is told again
+        held = state.get("held_tool")
+        if held and not any(q.get("kind") == "hold"
+                            and (" " + held + " ") in q["text"]
+                            for q in state["asks"]):
+            state.pop("held_tool", None)
         # Hold mode (P4): cache the document the hold path checks against
         # while the plan is paid; anything else drops it and PreToolUse
         # stays hands-off. With a confirmed agent contract that document
@@ -588,18 +764,27 @@ def main(event_name, session_id="", tool_name="", tool_input=None):
         # sends money" bites before an agent has proposed anything.
         # D-071: holding ships from the Pro plan up ("paid" covers an
         # older score deployment that predates the ladder).
-        tri = (agent or {}).get("contract") or {}
+        # Holding needs a name before the first record names the session.
+        # Only the name this process was launched with counts (never the
+        # settings file or the literal default): Claude Code's own export
+        # reports the session under exactly that name. It is used for the
+        # hold check only; warnings and reminders wait for the service
+        # (KYDE-518).
+        hold_name = name or (_launch_name() if sid else None)
+        hold_agent = agent if name else pick_agent(scores, hold_name)
+        state["hold_agent"] = hold_name
+        tri = (hold_agent or {}).get("contract") or {}
         agent_hash = (tri.get("hash")
                       if tri.get("status") == "confirmed" else None)
         frame_hash = (scores.get("frame") or {}).get("hash")
         paid = scores.get("plan") in ("pro", "team", "control", "paid")
         # a known agent is required so a hold is reported and approved
         # under the right name (KYDE-518); without one, stay hands-off.
-        if paid and name and (agent_hash or frame_hash):
-            doc_key = [agent_hash, frame_hash]
+        if paid and hold_name and (agent_hash or frame_hash):
+            doc_key = [agent_hash, frame_hash, hold_name]
             if doc_key != state.get("doc_key"):
                 try:
-                    resp = _fetch_contract(endpoint, key, name)
+                    resp = _fetch_contract(endpoint, key, hold_name)
                     cur = resp.get("current") or {}
                     eff = cur.get("effective") or cur.get("document")
                     if agent_hash and eff:
@@ -625,14 +810,29 @@ def main(event_name, session_id="", tool_name="", tool_input=None):
         except Exception:
             held = None
         if held:
-            print(json.dumps({"hookSpecificOutput": {
+            out = {"hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": held}}))
-            with open(state_file, "w") as fh:
-                json.dump(state, fh)
+                "permissionDecisionReason": held}}
+            if state.get("held_tool") != tool_name:
+                state["held_tool"] = tool_name
+                name = (state.get("hold_agent") or state.get("agent")
+                        or _fallback_name())
+                out["systemMessage"] = hold_question(endpoint, name,
+                                                     tool_name)
+            print(json.dumps(out))
+            save_state(state_file, state)
             return
         mode = (os.environ.get("KYDE_BLOCK") or "off").strip().lower()
+        # only a call that may run leaves its hashes for its tool_result:
+        # a held or denied call never gets one, and its row would go to
+        # the next allowed call of the same tool (Gemini 15.12.)
+        if not (mode == "deny" and msg and dangerous(snap)):
+            try:
+                send_entities(endpoint, key, session_id, tool_name,
+                              tool_input)
+            except Exception:
+                pass
         if mode not in ("off", "0", "no") and msg and dangerous(snap):
             if mode == "deny" or now - state.get("asked", 0) >= REMIND_S:
                 state["asked"] = now
@@ -641,17 +841,39 @@ def main(event_name, session_id="", tool_name="", tool_input=None):
                     "permissionDecision": ("deny" if mode == "deny"
                                            else "ask"),
                     "permissionDecisionReason": msg}}))
+    elif next_ask(state):
+        # one new question per call, each once; a pause the PreToolUse
+        # path already named is not asked twice
+        ask = next_ask(state, True)
+        out = ask_output("PostToolUse", ask)
+        if msg and (changed or now - state.get("warned", 0) >= REMIND_S):
+            # ultrareview 13.12. part 1 #8: a due warning is never pushed
+            # aside by a notice; both go, the warning first
+            state["warned"] = now
+            spec = out["hookSpecificOutput"]
+            spec["additionalContext"] = (msg + "\n\n"
+                                         + spec["additionalContext"])
+        print(json.dumps(out))
     elif msg and (changed or now - state.get("warned", 0) >= REMIND_S):
         state["warned"] = now
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PostToolUse",
             "additionalContext": msg}}))
-    with open(state_file, "w") as fh:
-        json.dump(state, fh)
+    elif (state.get("contract_state") == "none"
+          and state.get("contract_agent")
+          and nudge_due(cache, state["contract_agent"], now)):
+        # no contract, none open, none declined in 7 days: once a day.
+        # An alert or warning goes first; the reminder waits for a
+        # quiet call (Gemini 13.12.), its day is only used up when shown
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": contract_nudge(state["contract_agent"])}}))
+    save_state(state_file, state)
 
 
 if __name__ == "__main__":
     event, session, tool, tool_input = "PostToolUse", "", "", None
+    data = {}
     try:
         data = json.load(sys.stdin)
         event = data.get("hook_event_name") or event
@@ -661,6 +883,10 @@ if __name__ == "__main__":
     except Exception:
         pass
     try:
-        main(event, session, tool, tool_input)
+        # Joerg rule 16 (13.12.): the chat only points to the dashboard;
+        # nothing the person types is read. Old installs still call this
+        # hook on UserPromptSubmit: it does nothing there.
+        if event != "UserPromptSubmit":
+            main(event, session, tool, tool_input)
     except Exception:
         pass  # a broken hook must never break the agent
