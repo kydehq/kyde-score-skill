@@ -132,7 +132,7 @@ def _settings_env():
     (t39 17.12., kyde-lab): it passes no OTEL variables to hooks, so a
     per-project setup must reach the hook from the project's files, or
     the hook sends to another address and key than the telemetry."""
-    if CODEX:
+    if CODEX or GOOGLE:
         return {}  # D-121: Codex reads [otel] in its own config.toml
     env = {}
     for path in _settings_files():
@@ -259,6 +259,9 @@ def _scores(endpoint, key, session_id="", agent="", local="", project=""):
         # the name from this machine and the folder's name, so the
         # service can say which agent an unattributed session will be
         query["local"] = local
+        if GOOGLE:
+            # Until the first call arrives, ask only about this exact launch name.
+            query["agent"] = local + ("/" + project if project else "")
         if project:
             query["project"] = project
     if query:
@@ -511,7 +514,7 @@ def args_digest(tool_name, tool_input, salt):
 # machine, never the command.
 
 SHELL_TOOLS = frozenset({"Bash", "exec_command", "shell",
-                         "run_shell_command"})
+                         "run_shell_command", "run_command"})
 
 READ_COMMANDS = frozenset({"ls", "cat", "head", "tail", "wc", "grep", "rg",
                            "find", "pwd", "stat", "file", "which", "echo",
@@ -978,20 +981,20 @@ def project_root(cwd):
     return d
 
 
-def _shell_class(cmd):
+def _shell_class(cmd, workdir=None):
     """command_class with what only this machine knows: the repo's own
     remotes, its ignored paths, and whether a delete leaves the project
     (0.13.1: only the class is sent, never the folder)."""
     cwd = root = None
     if "rm" in cmd or "-delete" in cmd:
         try:
-            cwd = os.getcwd()
+            cwd = workdir or os.getcwd()
             root = project_root(cwd)
         except OSError:
             pass
     return command_class(
-        cmd, own_remotes() if "push" in cmd else ("origin",),
-        git_ignored if "rm" in cmd else None, cwd, root)
+        cmd, own_remotes(workdir) if "push" in cmd else ("origin",),
+        (lambda path: git_ignored(path, workdir)) if "rm" in cmd else None, cwd, root)
 
 
 def own_remotes(cwd=None):
@@ -1063,7 +1066,7 @@ _RED_EXEMPT = frozenset({
     "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TaskStop",
     "TaskOutput", "KillShell", "BashOutput", "Monitor", "apply_patch",
     "update_plan", "view_image", "web_search"})
-_SHELL = frozenset({"Bash", "exec_command", "shell", "run_shell_command"})
+_SHELL = frozenset({"Bash", "exec_command", "shell", "run_shell_command", "run_command"})
 # Claude Code's standard tools that can be undone: a copy of the
 # service's contract_doc.CC_STANDARD, pinned by test_hook_hold (Joerg
 # 16.12.: not in the baseline means a quiet first use, never a hold)
@@ -1131,7 +1134,7 @@ def command_of(tool_name, tool_input):
     """The command text of a shell call, or None for any other tool."""
     if tool_name not in SHELL_TOOLS or not isinstance(tool_input, dict):
         return None
-    cmd = tool_input.get("command", tool_input.get("cmd"))
+    cmd = tool_input.get("command", tool_input.get("cmd", tool_input.get("CommandLine")))
     if isinstance(cmd, list):  # some agents send argv
         cmd = " ".join(shlex.quote(str(c)) for c in cmd)
     return cmd if isinstance(cmd, str) else None
@@ -2534,6 +2537,7 @@ def _prune(cache, now):
 # knows no "ask" (the call would run), so a pause is a deny with the
 # reason; Stop takes JSON with systemMessage only (a decision would start
 # a new turn); and Codex reads exactly one JSON object.
+GOOGLE = False
 CODEX = False
 CODEX_TOOLS = {"Bash": "exec_command"}
 
@@ -3120,7 +3124,164 @@ def status_text(words, key=None, endpoint=None, me=None):
                 "dashboard: " + endpoint + "/dashboard")
 
 
+# Gemini's native logs can include raw arguments even with logPrompts off.
+# Build OTLP from the result hook instead. No approval or response override.
+def _google_otlp(data, agy, sid, name, project, fixed, turn):
+    if not agy and data.get("hook_event_name") == "BeforeModel":
+        request = data.get("llm_request")
+        model = request.get("model") if isinstance(request, dict) else None
+        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,150}", model):
+            return None
+        fields = {"event.name": "gemini_cli.api_request", "session.id": sid,
+                  "prompt_id": turn, "model": model}
+    else:
+        call = data.get("toolCall") if agy else data
+        if not isinstance(call, dict):
+            return None
+        tool = call.get("name" if agy else "tool_name")
+        if not isinstance(tool, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", tool):
+            return None
+        args = call.get("args" if agy else "tool_input")
+        event = "antigravity.tool_call" if agy else "gemini_cli.tool_call"
+        fields = {"event.name": event, "session.id": sid, "function_name": tool,
+                  "prompt_id": turn}
+        response = data.get("tool_response")
+        if agy:
+            fields["success"] = not bool(data.get("error"))
+        elif isinstance(response, dict):
+            fields["success"] = not (response.get("error") or response.get("isError")
+                                     or response.get("success") is False)
+        for k, v in (("event.sequence", data.get("stepIdx")), ("duration_ms", data.get("duration_ms"))):
+            if type(v) is int and 0 <= v < 1000000000:
+                fields[k] = v
+        model = data.get("modelName" if agy else "model")
+        if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,150}", model):
+            fields["model"] = model
+        if isinstance(args, dict):
+            salt = _salt()
+            fields["kyde.args.digest"] = args_digest(tool, args, salt)
+            for cls, hashes in entity_hashes(args, salt).items():
+                fields["kyde.entity." + cls] = hashes
+            cmd = command_of(tool, args)
+            if cmd is not None:
+                fields["kyde.cmd.class"] = _shell_class(cmd, _PROJECT)
+    resource = {"service.name": name, "kyde.source": "hook", "kyde.fixed": fixed}
+    if project:
+        resource["kyde.project"] = project
+
+    def value(v):
+        if isinstance(v, list):
+            return {"arrayValue": {"values": [value(x) for x in v]}}
+        if isinstance(v, bool):
+            return {"boolValue": v}
+        if isinstance(v, int):
+            return {"intValue": str(v)}
+        return {"stringValue": v}
+
+    def attrs(mapping):
+        return [{"key": k, "value": value(v)} for k, v in mapping.items()]
+
+    log = {"timeUnixNano": str(time.time_ns()), "attributes": attrs(fields)}
+    return json.dumps({"resourceLogs": [{"resource": {"attributes": attrs(resource)},
+                       "scopeLogs": [{"logRecords": [log]}]}]}).encode()
+
+
+def google_event(data, agy=False):
+    """Observe only. The session, tool and task metadata are the complete input contract."""
+    global GOOGLE, _PROJECT
+    GOOGLE = True
+    event = data.get("hookEventName" if agy else "hook_event_name")
+    sid = data.get("conversationId" if agy else "session_id")
+    if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", sid):
+        return {}
+    events = (("SessionStart", "PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse", "Stop")
+              if agy else ("SessionStart", "BeforeAgent", "BeforeModel", "AfterAgent",
+                           "BeforeTool", "AfterTool", "SessionEnd"))
+    if event not in events:
+        return {}
+    config = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                          "kyde", "google.json")
+    try:
+        with open(config) as fh:
+            cfg = json.load(fh)
+    except FileNotFoundError:
+        cfg = {}
+    key = os.environ.get("KYDE_KEY") or cfg.get("key")
+    if not key:
+        return {}
+    endpoint = (cfg.get("endpoint") or "https://score.kyde.com").rstrip("/")
+    fixed = _launch_name()
+    name = fixed or ("antigravity" if agy else "gemini-cli")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", name):
+        return {}
+    cwd = data.get("cwd")
+    if not cwd and agy:
+        paths = data.get("workspacePaths")
+        if isinstance(paths, list) and len(paths) == 1:
+            cwd = paths[0]
+    _PROJECT = cwd
+    project = None if fixed else project_name(cwd)
+    cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "kyde")
+    os.makedirs(cache, exist_ok=True)
+    identity = hashlib.sha256((key + "\0" + name + "\0" + sid).encode()).hexdigest()
+    path = os.path.join(cache, "hook-s-google-" + identity + ".json")
+    try:
+        with open(path) as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        state = {}
+        _prune(cache, time.time())
+    if not fixed:
+        if project and re.fullmatch(r"[A-Za-z0-9._-]{1,40}", project):
+            state.setdefault("project", project)
+        project = state.get("project")
+    if event == "BeforeAgent" or (agy and event == "Stop"):
+        state["turn"] = secrets.token_hex(16)
+    turn = state.setdefault("turn", secrets.token_hex(16))
+    if event in ("AfterTool", "PostToolUse", "BeforeModel"):
+        body = _google_otlp(data, agy, sid, name, project, bool(fixed), turn)
+        if body:
+            _send_detached(endpoint + "/v1/logs", key, body)
+    # BeforeTool has no guaranteed call ID. The result includes its own
+    # arguments, so parallel calls never need a positional join.
+    now = time.time()
+    if event in ("Stop", "BeforeModel") or (
+            event not in ("SessionStart", "SessionEnd", "AfterAgent", "PostInvocation")
+            and (now < state.get("next", 0) or (agy and event != "PreInvocation"))):
+        save_state(path, state)
+        return {}
+    state["next"] = now + THROTTLE_S
+    save_state(path, state)
+    if os.environ.get("KYDE_HOOK_OFFLINE") == "1" and not os.environ.get("KYDE_HOOK_SCORES_FILE"):
+        return {}
+    scores = _scores(endpoint, key, sid, "", name, project or "")
+    expected = name + ("/" + project if project else "")
+    if scores.get("session_service_name") not in (None, "", expected):
+        return {}
+    agent = pick_agent(scores, expected) or {}
+    asks = agent.get("asks") or ([agent["ask"]] if agent.get("ask") else [])
+    ids = sorted(str(a.get("id")) for a in asks if a.get("kind", "alert") == "alert")
+    notice = hashlib.sha256(json.dumps(ids).encode()).hexdigest() if ids else None
+    changed = state.get("notice") != notice
+    state["notice"] = notice
+    save_state(path, state)
+    if not changed or not ids:
+        return {}
+    text = "Kyde: an alert needs your review. Open the dashboard: " + endpoint + "/dashboard/alerts"
+    if agy:
+        return {"injectSteps": [{"systemMessage": {"systemMessage": "",
+                "metadata": {"user_markdown": text}}}]}
+    return {"systemMessage": text}
+
+
 if __name__ == "__main__":
+    if "--gemini" in sys.argv[1:] or "--antigravity" in sys.argv[1:]:
+        try:
+            result = google_event(json.load(sys.stdin), "--antigravity" in sys.argv[1:])
+        except Exception:
+            result = {}
+        print(json.dumps(result))
+        sys.exit(0)
     if sys.argv[1:2] == ["status"]:
         print(status_text(" ".join(sys.argv[2:])))
         sys.exit(0)
