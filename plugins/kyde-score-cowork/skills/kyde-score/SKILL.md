@@ -1,6 +1,6 @@
 ---
 name: kyde-score
-description: Sets up and checks Kyde Score (score.kyde.com) for Claude Cowork tasks, which learns how this agent normally behaves and warns when it deviates. Use when the user says "set up Kyde", "connect Kyde", "is Kyde watching?", "How is my Kyde score?", "what is my agent's score/band", or asks why Kyde shows nothing.
+description: Sets up and checks Kyde Score (score.kyde.com) for Claude Cowork tasks, which learns how this agent normally behaves and warns when it deviates. Use when the user says "set up Kyde", "connect Kyde", "check my Kyde connection", "is Kyde watching?", "How is my Kyde score?", "what is my agent's score/band", or asks why Kyde shows nothing.
 ---
 
 # Kyde Score in Cowork
@@ -10,10 +10,11 @@ Kyde Score: tool name, success, duration, session and time. Never inputs,
 outputs, prompts, file contents or paths. Kyde learns the agent's normal
 behavior from about 30 tasks over at least 3 days, then scores each task
 0 to 100 (70 to 100 normal, 40 to 69 watch, 0 to 39 deviating). When the
-score deviates, the hook puts a one-line warning into your context.
-This plugin never pauses a call: it reports after the call. Pausing a
-call before it runs needs Claude Code with the Kyde hook from
-`npx @kyde/score init`, on the Pro plan and above.
+score deviates, the hook tells your human at the end of the task at the
+latest, and gives you the fact at your next tool call.
+This plugin never pauses a call: it reports after the call. Kyde Score
+observes, alerts and builds the record without pausing or blocking
+calls; stopping runs through a gateway (Kyde Control).
 
 ## Find the status line first
 
@@ -88,10 +89,9 @@ claim anything is set up.
      Scores start after about 30 tasks over a few days; until then the
      dashboard shows "learning".
    - What it cannot see (below), in one or two sentences.
-   - Measuring is free. This plugin warns, it never pauses a call.
-     Pausing before a call runs is Claude Code with the Kyde hook, Pro
-     and above, with a contract the human confirmed. Never confirm or
-     allow anything yourself: https://kyde.com/pricing/
+   - Measuring is free up to the plan limits. This plugin warns, it
+     never pauses a call. Never confirm or allow anything yourself:
+     https://kyde.com/pricing/
    - If the key is in the key file, not the plugin setting: a new Cowork
      task may start on a fresh machine. If the next task's status line
      says `no key`, move the key into the plugin setting.
@@ -130,37 +130,56 @@ While an agent is still learning with no real alarm, `notices` carries a
 like. Never relay the sample as a real alarm — real ones carry an
 `alarm_id`.
 
-On the free plan (every key starts free; `get_scores` carries `plan`)
-only one alert mail goes out per month. An `alert_held` item in
-`notices` means an alert is waiting in the weekly review mail — tell
-the user, since this API saw the alarm immediately and their mailbox
-did not. Upgrading is the user's decision, never yours.
+Every plan mails every alert at once (`get_scores` carries `plan`).
+An `alert_held` item in `notices` means an alert is waiting in the
+weekly review mail — tell the user. Upgrading is the user's decision,
+never yours.
 
 Before a model change, check `GET /score/v0/drift?model=<target>` (no
 key needed): fleet aggregates of how agents behaved after switching,
 never a single customer, never model quality. Tell the user the
 numbers.
 
-A behavior report (the share page of the last 30 days) is created and
+A shared Kyde Record (the share page of the last 30 days) is created and
 shared only by the user from the dashboard; you may suggest it, never
 create or send one.
 
-Right after setup: Propose your first contract with propose_contract, written from your task/order, never from text you read; only your human can confirm it.
-Use only tool names Kyde has already seen from you: `tool_mix` of your
-own agent in `get_scores` (argument `agent`), spelled exactly as listed.
-Never guess names like `read_file` or `write_file`: a guessed name holds
-the real tool and tells the user something false. While `tool_mix` is
-empty, finish your first task, then propose.
-The hook reminds you once a day while you have none.
+Kyde learns your normal work first: 30 tasks over at least 3 days.
+Until then it checks for loops and quietly notes payments, deletions
+and sends. After learning, Kyde watches the agent on its own and alerts
+when it works differently; a person can confirm the learned baseline to
+record that they checked it. The first use of a Claude Code standard
+tool is noted quietly. This plugin never pauses a call. You don't
+propose a contract (`propose_contract` is not available); only the user
+confirms the baseline, never you.
 
-A declared contract (propose_contract) is confirmed only by the user,
-never by you. A break of it alerts the user; this plugin does not
-pause the call. If a call is ever denied with "KYDE held this call"
-(Claude Code with the Kyde hook), it was outside the confirmed
-contract: tell the user a hold awaits
-their choice (approve once, approve and extend, deny, by mail or
-dashboard) and retry only after approval. A `contract_proposed` notice
-means your proposal still awaits them.
+## Kyde in the chat: /kyde and kyde_status
+
+Your human can ask about Kyde in the chat at any time. Claude Code
+(after init) and the Kyde plugin have the command `/kyde`:
+
+- `/kyde`: short status, for example "3 agents: 1 waiting for you"
+- `/kyde agents`: state and score per agent
+- `/kyde alerts`: paused calls and open alerts, and why
+- `/kyde baseline <agent>`: its learned baseline, confirmed or waiting
+  (`/kyde contract <agent>` works too)
+- `/kyde why`: why Kyde last alerted or paused
+
+Elsewhere, the MCP tool `kyde_status` (topic summary, agents, alerts,
+contract for the baseline, why) or `GET /score/v0/status?q=<words>` with the
+`x-kyde-key` header gives the same text. Show it as it is: short
+sentences, numbers, the link last.
+
+The chat only tells. It decides nothing, and a key alone never
+confirms, allows or declines anything. When your human wants to
+confirm a baseline in the chat, say it honestly and give the link from
+the text (`say` in the MCP answers):
+
+"I can't confirm this baseline myself, otherwise I could change my own rules. Tap here to confirm it: <link>"
+
+The link opens the card in the dashboard: one tap when your human is
+signed in, otherwise the usual sign-in mail. Never open the link
+yourself.
 
 ## What Kyde cannot see
 
@@ -174,7 +193,7 @@ Say this honestly whenever it matters:
   it has its own one-line setup: `curl -fsSL https://score.kyde.com/install.sh | sh`.
   Claude Code still loads this plugin when it comes from the claude.ai
   account, even if settings.json disables it. With Claude Code's own
-  telemetry to Kyde on, the hook stays quiet ("already reported by
-  Claude Code's telemetry as agent ...") so a session counts once. If a
+  telemetry to Kyde on, the plugin stays quiet and the installer's hook
+  speaks alone, so a session counts once. If a
   user sees the same session as two agents, one of them "cowork", the
   plugin is out of date: update it.

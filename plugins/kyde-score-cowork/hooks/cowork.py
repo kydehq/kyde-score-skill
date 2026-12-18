@@ -23,7 +23,7 @@ One file, every event, told apart by hook_event_name on stdin:
 Claude Code with its own telemetry to Kyde (settings.json from `npx
 @kyde/score init` or llms.txt): Claude Code also loads this plugin when
 it comes from the claude.ai account, even if settings.json disables it.
-Then the hook stays quiet apart from the SessionStart line, because the
+Then the hook stays quiet (one Kyde voice, spec §1.5.6), because the
 telemetry already reports every call and the warn-hook from init already
 warns. Otherwise one session became two agents (KYDE-538).
 
@@ -55,8 +55,8 @@ import os
 import platform
 import sys
 import time
-import uuid
 import urllib.request
+import uuid
 
 FLUSH_S = 5.0
 MAX_BATCH = 20
@@ -147,11 +147,51 @@ def telemetry_to_kyde():
     return (env.get("OTEL_SERVICE_NAME") or "").strip() or "claude-code"
 
 
+def _named():
+    """The name the person gave this agent on purpose, if any: the
+    plugin option, KYDE_AGENT (as in the Claude Code hook), or
+    KYDE_AGENT_NAME. Such an agent is never split by project folder."""
+    return (_option("agent_name") or os.environ.get("KYDE_AGENT")
+            or os.environ.get("KYDE_AGENT_NAME") or "").strip()
+
+
 def agent_name():
-    name = (_option("agent_name") or os.environ.get("KYDE_AGENT_NAME")
+    """Gemini H4 (15.12.): plugin option, KYDE_AGENT, KYDE_AGENT_NAME,
+    then a shell-wide OTEL_SERVICE_NAME (Joerg's ~/.zshenv), the saved
+    name, else 'cowork'."""
+    res = ""
+    for part in (os.environ.get("OTEL_RESOURCE_ATTRIBUTES") or "").split(","):
+        k, _, v = part.partition("=")
+        if k.strip() == "service.name":
+            res = v.strip()
+    name = (_named() or os.environ.get("OTEL_SERVICE_NAME") or res
             or str(_saved().get("agent_name") or "") or DEFAULT_AGENT)
     name = "".join(c for c in name.strip() if c.isalnum() or c in "-_.")
     return name[:80] or DEFAULT_AGENT
+
+
+def send_project(key, sid, tool, cwd):
+    """One agent per project folder, as with the Claude Code hook (t4r's
+    journey 15.12.: every Cowork session was one agent 'cowork'). Only
+    the folder's name leaves the machine, once per session; nothing when
+    the agent has a name of its own, or in a container or temp folder."""
+    if _named():
+        return None
+    sys.path.insert(0, HERE)
+    import hook  # noqa: E402  (shipped next to this file)
+    project = hook.project_name(cwd)
+    if not project:
+        return None
+    body = json.dumps({"session_id": sid, "tool_name": tool or "unknown",
+                       "entities": {}, "project": project}).encode()
+    out = os.environ.get("KYDE_HOOK_ENTITIES_FILE")  # test seam
+    if out:
+        with open(out, "w") as fh:
+            fh.write(body.decode())
+        return project
+    # one sender for both hooks: no fork on macOS (t39 17.12.)
+    hook._send_detached(endpoint() + "/score/v0/entities", key, body)
+    return project
 
 
 def endpoint():
@@ -286,6 +326,45 @@ def warn(key, name, event, sid):
     return json.loads(text) if text else None
 
 
+def check(key, name, data, sid):
+    """PreToolUse (t39 15.12., D-078): the same local check as the Claude
+    Code hook (hook.py, unchanged): it sends the call's recipient hashes
+    and, when the amount is over the charter or contract limit, only
+    which limit (never the amount, D-064). Kyde alerts. Cowork never
+    pauses (claim 30): KYDE_HOLD is off here and the hook's answer is
+    dropped, so nothing reaches Cowork."""
+    os.environ["OTEL_EXPORTER_OTLP_HEADERS"] = f"x-kyde-key={key}"
+    os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = endpoint()
+    os.environ["OTEL_SERVICE_NAME"] = name
+    sys.path.insert(0, HERE)
+    import hook  # noqa: E402  (shipped next to this file)
+    before = os.environ.get("KYDE_HOLD")
+    os.environ["KYDE_HOLD"] = "off"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            hook.main("PreToolUse", str(data.get("session_id") or sid),
+                      str(data.get("tool_name") or ""),
+                      data.get("tool_input") if isinstance(
+                          data.get("tool_input"), dict) else None,
+                      str(data.get("cwd") or ""), call_id=data.get("tool_use_id"))
+    except Exception:
+        pass
+    finally:
+        if before is None:
+            os.environ.pop("KYDE_HOLD", None)
+        else:
+            os.environ["KYDE_HOLD"] = before
+    return None
+
+
+def other_key():
+    """True when Claude Code's settings carry a Kyde key (the installer
+    writes it there), so another Kyde path watches this machine."""
+    env = _settings_env()
+    return bool(_from_headers(env.get("OTEL_EXPORTER_OTLP_HEADERS"))
+                or str(env.get("KYDE_KEY") or "").strip())
+
+
 def session_status(key, where, name, sid):
     env = "cloud" if not os.path.exists("/Applications") else "local"
     if key:
@@ -306,16 +385,37 @@ def session_status(key, where, name, sid):
                                    "additionalContext": ctx}}
 
 
-def quiet_status(otel_name, sid):
-    human = (f"Kyde: this session is already reported by Claude Code's "
-             f"telemetry as agent '{otel_name}'. The plugin stays quiet.")
+def quiet_status(otel_name, sid, clash=False):
     ctx = (f"Kyde plugin: quiet. session_id={sid}. Claude Code's own "
            f"OpenTelemetry export reports this session to Kyde Score as "
            f"agent '{otel_name}', so the plugin does not report it a "
            "second time.")
-    return {"systemMessage": human,
+    out = {"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                  "additionalContext": ctx}}
+    # spec §1.5.6: one Kyde voice; while Kyde watches normally the start
+    # says nothing to the person (t39 16.12.). A line only when two
+    # installations get in each other's way: the plugin holds a key of
+    # its own that is not the one reporting.
+    if clash:
+        out["systemMessage"] = (
+            "Kyde: the Kyde installer's setup in Claude Code reports this "
+            "session; the Kyde plugin's own key is not used here.")
+    return out
+
+
+def export_off_status(sid):
+    """A Kyde key in Claude Code's settings, but its export is off:
+    nothing of this session reaches Kyde (t39 16.12.)."""
+    return {"systemMessage": ("Kyde: not watching this session. Claude "
+                              "Code's settings hold a Kyde key, but the "
+                              "export to Kyde is off; run the Kyde "
+                              "installer again to turn it on."),
             "hookSpecificOutput": {"hookEventName": "SessionStart",
-                                   "additionalContext": ctx}}
+                                   "additionalContext": (
+                f"Kyde plugin: quiet, no key of its own. session_id={sid}. "
+                "Claude Code's settings carry a Kyde key, but "
+                "CLAUDE_CODE_ENABLE_TELEMETRY or OTEL_LOGS_EXPORTER=otlp "
+                "is off, so nothing of this session is reported.")}}
 
 
 @contextlib.contextmanager
@@ -341,17 +441,37 @@ def main(data):
     sid = _safe(data.get("session_id"))
     otel = telemetry_to_kyde()
     if otel:
-        return quiet_status(otel, sid) if event == "SessionStart" else None
+        if event != "SessionStart":
+            return None
+        key, where = resolve_key()
+        mine = _from_headers({**_settings_env(), **os.environ}.get(
+            "OTEL_EXPORTER_OTLP_HEADERS"))
+        return quiet_status(otel, sid, clash=bool(
+            key and where in ("plugin setting", "key file") and key != mine))
     now = time.time()  # before the lock: waiting is not the tool's time
     path = _state_path(sid)
     with _locked(path):
         out = _main(data, event, sid, path, now)
+    if event == "PreToolUse":
+        # outside the lock: the check may wait on the network
+        key, _ = resolve_key()
+        if key:
+            check(key, agent_name(), data, sid)
+        return None
     if event in ("PostToolUse", "PostToolUseFailure") and out == "warn":
         # outside the lock: the warn-hook may wait on the network
         key, _ = resolve_key()
         out = warn(key, agent_name(), "PostToolUse", sid)
         if out and "hookSpecificOutput" in out:
             out["hookSpecificOutput"]["hookEventName"] = event
+    elif event in ("Stop", "UserPromptSubmit"):
+        # spec §1.5.1 (16.12.): the batch went out above (Stop flushes);
+        # the hook says its alarm at the end of the same task, or what
+        # that end missed at the next prompt, with its time. Never blocks.
+        key, _ = resolve_key()
+        out = warn(key, agent_name(), event, sid) if key else None
+        if out and event == "Stop":
+            out.pop("hookSpecificOutput", None)
     return out
 
 
@@ -364,7 +484,11 @@ def _main(data, event, sid, path, now):
     out = None
 
     if event == "SessionStart":
-        out = session_status(key, where, name, sid)
+        # spec §1.5.6 (t4r 16.12.): one Kyde voice. Without a key of its
+        # own the plugin sends nothing; when another Kyde path on this
+        # machine has a key (the installer's hook), only that one speaks
+        out = (export_off_status(sid) if not key and other_key() else
+               session_status(key, where, name, sid))
         if key:
             flush(state, key, name, now, force=True)
     elif not key:
@@ -372,6 +496,13 @@ def _main(data, event, sid, path, now):
     elif event == "UserPromptSubmit":
         state["prompt_id"] = uuid.uuid4().hex
     elif event == "PreToolUse":
+        if not state.get("project_sent"):
+            state["project_sent"] = 1
+            try:
+                send_project(key, sid, data.get("tool_name"),
+                             data.get("cwd") or "")
+            except Exception:
+                pass
         tuid = str(data.get("tool_use_id") or "")
         if tuid:
             starts = state.setdefault("starts", {})
@@ -390,7 +521,29 @@ def _main(data, event, sid, path, now):
     return out
 
 
+def status(words):
+    """The /kyde command in the plugin: the same text as in Claude Code,
+    with the plugin's key and agent name."""
+    key, _where = resolve_key()
+    if not key:
+        key = _from_headers(_settings_env().get("OTEL_EXPORTER_OTLP_HEADERS"))
+    sys.path.insert(0, HERE)
+    import hook  # noqa: E402  (shipped next to this file)
+    if not key:
+        return ("Kyde: no key yet, so Kyde sees nothing. Ask Claude to "
+                "'set up Kyde'.")
+    return hook.status_text(words, key=key, endpoint=endpoint(),
+                            me=telemetry_to_kyde() or agent_name())
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["status"]:
+        try:
+            print(status(" ".join(sys.argv[2:])))
+        except Exception:
+            print("Kyde did not answer. Open the dashboard: "
+                  "https://score.kyde.com/dashboard")
+        sys.exit(0)
     try:
         data = json.load(sys.stdin)
     except Exception:
