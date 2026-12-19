@@ -1,18 +1,18 @@
 ---
 name: kyde-score
-description: Sets up and checks Kyde Score (score.kyde.com) for Claude Cowork tasks, which learns how this agent normally behaves and warns when it deviates. Use when the user says "set up Kyde", "connect Kyde", "check my Kyde connection", "is Kyde watching?", "How is my Kyde score?", "what is my agent's score/band", or asks why Kyde shows nothing.
+description: Sets up and checks Kyde (score.kyde.com) for Claude Cowork tasks, which learns how this agent normally behaves and warns when it deviates. Use when the user says "set up Kyde", "connect Kyde", "check my Kyde connection", "is Kyde watching?", "How is my Kyde score?", "what is my agent's score/band", or asks why Kyde shows nothing.
 ---
 
-# Kyde Score in Cowork
+# Kyde in Cowork
 
 This plugin has a hook that reports every tool call of a Cowork task to
-Kyde Score: tool name, success, duration, session and time. Never inputs,
+Kyde: tool name, success, duration, session and time. Never inputs,
 outputs, prompts, file contents or paths. Kyde learns the agent's normal
 behavior from about 30 tasks over at least 3 days, then scores each task
 0 to 100 (70 to 100 normal, 40 to 69 watch, 0 to 39 deviating). When the
 score deviates, the hook tells your human at the end of the task at the
 latest, and gives you the fact at your next tool call.
-This plugin never pauses a call: it reports after the call. Kyde Score
+This plugin never pauses a call: it reports after the call. Kyde
 observes, alerts and builds the record without pausing or blocking
 calls; stopping runs through a gateway (Kyde Control).
 

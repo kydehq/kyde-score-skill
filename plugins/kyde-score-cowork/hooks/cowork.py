@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kyde Score hook for Claude Cowork (plugin kyde-score).
+"""Kyde hook for Claude Cowork (plugin kyde-score).
 
 Cowork tasks run in Anthropic's cloud (Linux) and export no telemetry a
 user can point at Kyde, so this hook reports the calls itself — the way
@@ -372,7 +372,7 @@ def session_status(key, where, name, sid):
                  f"(tool names and timing only, never content).")
         ctx = (f"Kyde plugin: active. session_id={sid}, agent={name}, "
                f"key from {where}, env={env}/{platform.system()}. "
-               "Tool calls in this task are reported to Kyde Score as "
+               "Tool calls in this task are reported to Kyde as "
                "metadata only. Normal chat without tool calls is not seen.")
     else:
         human = "Kyde: not watching yet, no key. Ask Claude to 'set up Kyde'."
@@ -387,7 +387,7 @@ def session_status(key, where, name, sid):
 
 def quiet_status(otel_name, sid, clash=False):
     ctx = (f"Kyde plugin: quiet. session_id={sid}. Claude Code's own "
-           f"OpenTelemetry export reports this session to Kyde Score as "
+           f"OpenTelemetry export reports this session to Kyde as "
            f"agent '{otel_name}', so the plugin does not report it a "
            "second time.")
     out = {"hookSpecificOutput": {"hookEventName": "SessionStart",
