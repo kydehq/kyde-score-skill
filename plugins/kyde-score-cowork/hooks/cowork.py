@@ -339,14 +339,20 @@ def check(key, name, data, sid):
     sys.path.insert(0, HERE)
     import hook  # noqa: E402  (shipped next to this file)
     before = os.environ.get("KYDE_HOLD")
+    before_agent = os.environ.get("KYDE_AGENT")
+    named = _named()
     os.environ["KYDE_HOLD"] = "off"
+    if named:
+        os.environ["KYDE_AGENT"] = named
+    out = io.StringIO()
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(out):
             hook.main("PreToolUse", str(data.get("session_id") or sid),
                       str(data.get("tool_name") or ""),
                       data.get("tool_input") if isinstance(
                           data.get("tool_input"), dict) else None,
-                      str(data.get("cwd") or ""), call_id=data.get("tool_use_id"))
+                      "" if named else str(data.get("cwd") or ""),
+                      call_id=data.get("tool_use_id"))
     except Exception:
         pass
     finally:
@@ -354,6 +360,21 @@ def check(key, name, data, sid):
             os.environ.pop("KYDE_HOLD", None)
         else:
             os.environ["KYDE_HOLD"] = before
+        if before_agent is None:
+            os.environ.pop("KYDE_AGENT", None)
+        else:
+            os.environ["KYDE_AGENT"] = before_agent
+    text = out.getvalue().strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            msg = parsed.get("systemMessage") if isinstance(parsed, dict) else ""
+            # Only surface one-shot key/quota failure notices (401/403/429);
+            # PreToolUse stays quiet on normal alerts (claim 30, PostToolUse warns).
+            if isinstance(msg, str) and msg.startswith("Kyde can't send data for "):
+                return {"systemMessage": msg}
+        except Exception:
+            pass
     return None
 
 
@@ -369,7 +390,8 @@ def session_status(key, where, name, sid):
     env = "cloud" if not os.path.exists("/Applications") else "local"
     if key:
         human = (f"Kyde: watching this task as agent '{name}' "
-                 f"(tool names and timing only, never content).")
+                 "(tool names, timing, command kind, folder name and "
+                 "hashed targets; never content).")
         ctx = (f"Kyde plugin: active. session_id={sid}, agent={name}, "
                f"key from {where}, env={env}/{platform.system()}. "
                "Tool calls in this task are reported to Kyde as "
@@ -455,9 +477,7 @@ def main(data):
     if event == "PreToolUse":
         # outside the lock: the check may wait on the network
         key, _ = resolve_key()
-        if key:
-            check(key, agent_name(), data, sid)
-        return None
+        return check(key, agent_name(), data, sid) if key else None
     if event in ("PostToolUse", "PostToolUseFailure") and out == "warn":
         # outside the lock: the warn-hook may wait on the network
         key, _ = resolve_key()
@@ -539,7 +559,9 @@ def status(words):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["status"]:
         try:
-            print(status(" ".join(sys.argv[2:])))
+            words = (sys.stdin.read() if sys.argv[2:3] == ["--stdin"]
+                     else " ".join(sys.argv[2:]))
+            print(status(words))
         except Exception:
             print("Kyde did not answer. Open the dashboard: "
                   "https://score.kyde.com/dashboard")

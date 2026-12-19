@@ -299,13 +299,22 @@ def snapshot(agent):
     """The few fields both events decide on, cache-friendly."""
     if agent is None:
         return {"band": None, "score": None, "alarms_total": 0,
-                "loop_calls": 0}
-    loops = [int(a.get("duplicate_calls") or 0)
-             for a in agent.get("alarms") or []
-             if a.get("channel") == "loop"]
+                "loop_calls": 0, "loop_n": 0, "loop_entries": []}
+    entries = []
+    for a in agent.get("alarms") or []:
+        if a.get("channel") == "loop":
+            rid = a.get("run_id") or ""
+            rec = a.get("record_id")
+            aid = a.get("id")
+            lid = (f"{rid}:{rec}" if rec is not None else
+                   (f"{rid}:{aid}" if aid is not None else
+                    (f"{rid}:{a.get('tool_name') or ''}" if rid else "")))
+            entries.append([lid, int(a.get("duplicate_calls") or 0)])
     return {"band": agent.get("band"), "score": agent.get("score"),
             "alarms_total": agent.get("alarms_total", 0),
-            "loop_calls": max(loops, default=0), "loop_n": len(loops)}
+            "loop_calls": max((c for _, c in entries), default=0),
+            "loop_n": len(entries),
+            "loop_entries": entries}
 
 
 _LOOK = {"watch": "worth a look", "deviating": "needs a look"}
@@ -547,6 +556,62 @@ def _segment_reads(words):
     return True
 
 
+def _strip_comments(command):
+    """Drop POSIX shell comments (# at word start outside quotes/escapes)."""
+    out, ctx = [], []
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        top = ctx[-1] if ctx else None
+        if top == "'":
+            out.append(ch)
+            if ch == "'":
+                ctx.pop()
+            i += 1
+        elif top == '"':
+            if ch == "\\" and i + 1 < n:
+                out.append(command[i:i + 2])
+                i += 2
+            elif ch == '"':
+                out.append(ch)
+                ctx.pop()
+                i += 1
+            elif ch == "$" and i + 1 < n and command[i + 1] == "(":
+                out.append("$(")
+                ctx.append("$(")
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                out.append(command[i:i + 2])
+                i += 2
+            elif ch == "'":
+                out.append(ch)
+                ctx.append("'")
+                i += 1
+            elif ch == '"':
+                out.append(ch)
+                ctx.append('"')
+                i += 1
+            elif ch == "$" and i + 1 < n and command[i + 1] == "(":
+                out.append("$(")
+                ctx.append("$(")
+                i += 2
+            elif ch == ")" and top == "$(":
+                out.append(ch)
+                ctx.pop()
+                i += 1
+            elif ch == "#" and (i == 0 or command[i - 1] in " \t\r\n;|&()"):
+                while i < n and command[i] != "\n":
+                    i += 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
 def classify_command(command):
     """"read" when every part of the command only reads, else "other"."""
     if not isinstance(command, str) or not command.strip():
@@ -554,7 +619,9 @@ def classify_command(command):
     if any(b in command for b in _RAW_BAD):
         return "other"
     try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex = shlex.shlex(_strip_comments(command), posix=True,
+                          punctuation_chars=True)
+        lex.commenters = ""
         lex.whitespace_split = True
         tokens = list(lex)
     except ValueError:
@@ -607,10 +674,11 @@ def _words_of(command, depth=0):
     # 0.13.1 (16.12.): a newline outside quotes ends a command like ';'
     # (it read as a space: 'echo x<newline>rm -rf b' was no delete); a
     # backslash before it continues the line
-    command = str(command).replace("\\\n", " ")
+    command = _strip_comments(str(command).replace("\\\n", " "))
     try:
         lex = shlex.shlex(command, posix=True,
                           punctuation_chars="();<>|&\n")
+        lex.commenters = ""
         lex.whitespace = " \t\r"
         lex.whitespace_split = True
         tokens = list(lex)
@@ -651,24 +719,40 @@ def _words_of(command, depth=0):
     return out
 
 
-_PREFIXES = ("sudo", "env", "nohup", "time", "command", "exec")
-# options of sudo and env that take the next word as their value
-_PREFIX_ARGS = {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U",
-                "-S", "-P"}
+_SHELL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do",
+                             "while", "until", "{", "!"})
+_PREFIXES = ("sudo", "env", "nohup", "time", "command", "exec", "xargs")
+# options of prefixes that take the next word as their value
+_PREFIX_ARGS = {
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U",
+             "-T", "-R"},
+    "env": {"-u", "-C", "-S", "-P"},
+    "exec": {"-a"},
+    "xargs": {"-I", "-J", "-L", "-n", "-P", "-s", "-E", "-d", "-a",
+              "-R", "-S", "--max-args", "--max-lines", "--max-procs",
+              "--max-chars", "--delimiter", "--arg-file",
+              "--process-slot-var"},
+}
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 
 
 def _without_prefix(words):
-    """VAR=1, sudo -u root, env -i: the command comes after."""
+    """VAR=1, sudo -u root, env -i, xargs, compound keywords: the command comes after."""
     while words:
         w = words[0]
-        if "=" in w and not w.startswith("-"):
+        base = w.rsplit("/", 1)[-1]
+        if w in _SHELL_KEYWORDS:
             words = words[1:]
-        elif w in _PREFIXES:
+        elif "=" in w and not w.startswith("-"):
+            words = words[1:]
+        elif base in _PREFIXES:
+            val_opts = _PREFIX_ARGS.get(base, ())
             words = words[1:]
             while words and words[0].startswith("-"):
                 flag, words = words[0], words[1:]
-                if flag in _PREFIX_ARGS and words:
+                if flag == "--":
+                    break
+                if flag in val_opts and words:
                     words = words[1:]
         else:
             break
@@ -854,7 +938,9 @@ def _segment_danger(words, own=("origin",), ignored=None, where=None):
         # t39 15.12.: build output the project ignores (node_modules,
         # dist) is not a delete; `ignored` asks git on the machine
         targets = [a for a in args if not a.startswith("-")]
-        if ignored and targets and all(ignored(t) for t in targets):
+        if ignored and targets and all(
+                (where is None or where(t) == "inside") and ignored(t)
+                for t in targets):
             return None
         if targets and all(_temp_path(t) for t in targets):
             return None  # lab 15.12.: a temp folder is scratch
@@ -927,13 +1013,14 @@ def danger_class(command, own=("origin",), ignored=None, cwd=None,
         return None
     rank = {"delete:outside": 3, "delete": 2, "send": 1}
     found = "delete" if _SQL_DELETE.search(command) else None
-    here = cwd
+    here, moved = cwd, False
     for words in _words_of(command):
         if words[0] == "cd":
             here = _cd(words, here)
+            moved = True
             continue
         where = (lambda p, c=here: _place(p, c, root)) if root else None
-        d = _segment_danger(words, own, ignored, where)
+        d = _segment_danger(words, own, None if moved else ignored, where)
         if d and rank[d] > rank.get(found, 0):
             found = d
     return found
@@ -1014,21 +1101,76 @@ def own_remotes(cwd=None):
     return tuple(own)
 
 
-_HEREDOC_OPEN = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_HEREDOC_OPEN = re.compile(
+    r"<<-?\s*(?:(['\"])([A-Za-z_][A-Za-z0-9_]*)\1|\\?([A-Za-z_][A-Za-z0-9_]*))"
+)
+
+
+def _heredoc_delims(line, ctx):
+    """Heredoc terminators opened outside quotes/comments on `line`."""
+    delims = []
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        top = ctx[-1] if ctx else None
+        if top == "'":
+            if ch == "'":
+                ctx.pop()
+            i += 1
+        elif top == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+            elif ch == '"':
+                ctx.pop()
+                i += 1
+            elif ch == "$" and i + 1 < n and line[i + 1] == "(":
+                ctx.append("$(")
+                i += 2
+            else:
+                i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+            elif ch == "'":
+                ctx.append("'")
+                i += 1
+            elif ch == '"':
+                ctx.append('"')
+                i += 1
+            elif ch == "$" and i + 1 < n and line[i + 1] == "(":
+                ctx.append("$(")
+                i += 2
+            elif ch == ")" and top == "$(":
+                ctx.pop()
+                i += 1
+            elif ch == "#" and (i == 0 or line[i - 1] in " \t\r;|&()"):
+                break
+            elif line[i:i + 3] == "<<<":
+                i += 3
+            elif line[i:i + 2] == "<<":
+                m = _HEREDOC_OPEN.match(line, i)
+                if m:
+                    delims.append(m.group(2) or m.group(3))
+                    i = m.end()
+                else:
+                    i += 2
+            else:
+                i += 1
+    return delims
 
 
 def strip_heredocs(command):
     """0.13.1 (D-095 fix 1, lab 16.12.): the body of a heredoc is data,
     not a command. Keeps the line that opens it, drops the lines up to
     its terminator (leading tabs allowed, as with <<-)."""
-    out, waiting = [], []
+    out, waiting, ctx = [], [], []
     for line in str(command).split("\n"):
         if waiting:
             if line.strip() == waiting[0]:
                 waiting.pop(0)
             continue
         out.append(line)
-        waiting += [m.group(2) for m in _HEREDOC_OPEN.finditer(line)]
+        waiting += _heredoc_delims(line, ctx)
     return "\n".join(out)
 
 
@@ -2681,6 +2823,7 @@ def main(event_name, session_id="", tool_name="", tool_input=None, cwd="", call_
     down = now < state.get("down_until", 0)
     if down:
         offline_pause(state, now)
+    fresh_score = False
     if (now - state.get("checked", 0) >= THROTTLE_S or unconfirmed
             or force) and not down:
         state["checked"] = now
@@ -2708,18 +2851,28 @@ def main(event_name, session_id="", tool_name="", tool_input=None, cwd="", call_
                         now + int(retry))) if retry.isdigit() else "")
                 except Exception:
                     retry = ""
+                fail_msg = key_failed(
+                    code, state.get("agent") or _local_name(cwd), retry)
+                if state.get("paid") and event_name == "PreToolUse":
+                    # Review B #3: pause must still check the cached baseline
+                    # on 401/403/429 (same Astra #4 outage path)
+                    state["fail_due"] = fail_msg
+                    save_state(state_file, state)
+                    return main(event_name, session_id, tool_name, tool_input,
+                                cwd, call_id)
                 save_state(state_file, state)
-                print(json.dumps({"systemMessage": key_failed(
-                    code, state.get("agent") or _local_name(cwd), retry)}))
+                print(json.dumps({"systemMessage": fail_msg}))
                 return
             save_state(state_file, state)
             if state.get("paid") and event_name == "PreToolUse":
                 # Astra #4: the same outage path as the calls after it:
                 # the cached baseline is checked, not skipped
-                return main(event_name, session_id, tool_name, tool_input, cwd)
+                return main(event_name, session_id, tool_name, tool_input,
+                            cwd, call_id)
             raise  # fail open: the call runs, nothing is printed
         state.pop("down_until", None)
         state.pop("fail_told", None)  # sending works again
+        state.pop("fail_due", None)
         state.pop("gap_told", None)
         flush_outbox(endpoint, key, state)
         quota = "daily_quota" in str((scores.get("degraded") or {}).get(
@@ -2759,6 +2912,7 @@ def main(event_name, session_id="", tool_name="", tool_input=None, cwd="", call_
         # is not this session's behaviour. A human-confirmed contract
         # does not go stale, so the hold path below keeps the full agent.
         score_agent = None if _stale(agent, now) else agent
+        fresh_score = score_agent is not None
         seen = snapshot(score_agent)
         changed = any(seen[k] != state.get(k)
                       for k in ("band", "alarms_total"))
@@ -2908,7 +3062,16 @@ def main(event_name, session_id="", tool_name="", tool_input=None, cwd="", call_
     who_t = state.get("contract_agent") or state.get("hold_agent") or ""
     told = told_load(cache)
     mine = dict(told.get(who_t) or {}) if who_t else {}
-    if (state.get("loop_n") or 0) <= (mine.get("loops") or 0):
+    cur_entries = state.get("loop_entries") or []
+    cur_loop_n = state.get("loop_n") or 0
+    if fresh_score and cur_loop_n < (mine.get("loops") or 0):
+        # Review B #7: old loops aged out of RECOVERY_RUNS, lower watermark
+        mine["loops"] = cur_loop_n
+    if cur_entries and all(e[0] for e in cur_entries):
+        seen_lids = set(mine.get("loop_ids") or [])
+        fresh_calls = [e[1] for e in cur_entries if e[0] not in seen_lids]
+        snap["loop_calls"] = max(fresh_calls, default=0)
+    elif cur_loop_n <= (mine.get("loops") or 0):
         snap["loop_calls"] = 0
     if who_t:
         state["asks_shown"] = list(dict.fromkeys(
@@ -2968,6 +3131,11 @@ def main(event_name, session_id="", tool_name="", tool_input=None, cwd="", call_
                         "red line stays on" in held,
                         "blocks" if "; the charter blocks it: " in held else
                         "says" if "; the charter says: " in held else "")
+            fail_msg = state.pop("fail_due", None)
+            if fail_msg:
+                out["systemMessage"] = (
+                    (out["systemMessage"] + " " + fail_msg).strip()
+                    if out.get("systemMessage") else fail_msg)
             print(json.dumps(out))
             save_state(state_file, state)
             return
@@ -2997,6 +3165,8 @@ def main(event_name, session_id="", tool_name="", tool_input=None, cwd="", call_
                 alert = red_alert(endpoint, state, tool_name, tool_input)
             except Exception:
                 alert = None
+        if alert is None and state.get("fail_due"):
+            alert = state.pop("fail_due")
         if alert is None and state.pop("gap_due", None):
             state["gap_told"] = True
             alert = GAP_TEXT.format(name=state.get("hold_agent")
@@ -3026,6 +3196,11 @@ def main(event_name, session_id="", tool_name="", tool_input=None, cwd="", call_
             state["warned"] = now
             mine["warn"], mine["loops"] = warn_id(state), state.get(
                 "loop_n") or 0
+            new_lids = [e[0] for e in (state.get("loop_entries") or [])
+                        if e[0]]
+            if new_lids:
+                mine["loop_ids"] = list(dict.fromkeys(
+                    (mine.get("loop_ids") or []) + new_lids))[-ASKS_KEPT:]
             state.pop("warn_due", None)
             due.append((2, msg))
             notes.append(agent_fact)
@@ -3186,6 +3361,64 @@ def _google_otlp(data, agy, sid, name, project, fixed, turn):
                        "scopeLogs": [{"logRecords": [log]}]}]}).encode()
 
 
+GOOGLE_BURST = 10
+GOOGLE_FLUSH_S = 2.0
+GOOGLE_MAX_RPM = 50
+GOOGLE_BATCH_MAX = 100
+GOOGLE_QUEUE_MAX = 500
+
+
+def _google_enqueue_and_flush(cache, endpoint, key, rl_items, flush_now, now):
+    """Review B #7: batch Gemini/Antigravity OTLP logs per key so >60 calls/min
+    stay below INGEST_RPM_PER_KEY (60/min) without dropping events."""
+    kfp = _kfp(key)
+    spool = os.path.join(cache, "hook-g-batch-" + kfp + ".json")
+    lock_path = os.path.join(cache, "hook-g-batch-" + kfp + ".lock")
+    batches = []
+    lock_fh = None
+    try:
+        try:
+            import fcntl
+            lock_fh = open(lock_path, "a+")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            lock_fh = None
+        try:
+            with open(spool) as fh:
+                box = json.load(fh)
+        except (OSError, ValueError):
+            box = {}
+        sent = [t for t in (box.get("sent") or [])
+                if isinstance(t, (int, float)) and now - t < 60.0]
+        queue = list(box.get("queue") or [])
+        if rl_items:
+            queue.extend(rl_items)
+            if len(queue) > GOOGLE_QUEUE_MAX:
+                queue = queue[-GOOGLE_QUEUE_MAX:]
+        last_sent = sent[-1] if sent else 0.0
+        under_burst = len(sent) < GOOGLE_BURST
+        interval_ok = (now - last_sent) >= GOOGLE_FLUSH_S
+        if queue and len(sent) < GOOGLE_MAX_RPM and (
+                under_burst or flush_now or interval_ok
+                or len(queue) >= GOOGLE_BATCH_MAX):
+            while queue and len(sent) < GOOGLE_MAX_RPM:
+                batches.append(queue[:GOOGLE_BATCH_MAX])
+                queue = queue[GOOGLE_BATCH_MAX:]
+                sent.append(now)
+                if not flush_now:
+                    break
+        save_state(spool, {"sent": sent, "queue": queue})
+    finally:
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+    for batch in batches:
+        _send_detached(endpoint + "/v1/logs", key,
+                       json.dumps({"resourceLogs": batch}).encode())
+
+
 def google_event(data, agy=False):
     """Observe only. The session, tool and task metadata are the complete input contract."""
     global GOOGLE, _PROJECT
@@ -3238,13 +3471,16 @@ def google_event(data, agy=False):
     if event == "BeforeAgent" or (agy and event == "Stop"):
         state["turn"] = secrets.token_hex(16)
     turn = state.setdefault("turn", secrets.token_hex(16))
+    now = time.time()
     if event in ("AfterTool", "PostToolUse", "BeforeModel"):
         body = _google_otlp(data, agy, sid, name, project, bool(fixed), turn)
         if body:
-            _send_detached(endpoint + "/v1/logs", key, body)
+            rl_items = json.loads(body).get("resourceLogs") or []
+            _google_enqueue_and_flush(cache, endpoint, key, rl_items, False, now)
+    elif event in ("Stop", "SessionEnd", "AfterAgent", "PostInvocation"):
+        _google_enqueue_and_flush(cache, endpoint, key, [], True, now)
     # BeforeTool has no guaranteed call ID. The result includes its own
     # arguments, so parallel calls never need a positional join.
-    now = time.time()
     if event in ("Stop", "BeforeModel") or (
             event not in ("SessionStart", "SessionEnd", "AfterAgent", "PostInvocation")
             and (now < state.get("next", 0) or (agy and event != "PreInvocation"))):
@@ -3283,7 +3519,9 @@ if __name__ == "__main__":
         print(json.dumps(result))
         sys.exit(0)
     if sys.argv[1:2] == ["status"]:
-        print(status_text(" ".join(sys.argv[2:])))
+        words = (sys.stdin.read() if sys.argv[2:3] == ["--stdin"]
+                 else " ".join(sys.argv[2:]))
+        print(status_text(words))
         sys.exit(0)
     event, session, tool, tool_input, cwd = "PostToolUse", "", "", None, ""
     data = {}
