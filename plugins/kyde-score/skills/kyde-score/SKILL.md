@@ -1,9 +1,9 @@
 ---
 name: kyde-score
-description: Integrate an AI agent or agent harness with Kyde Score (score.kyde.com), the hosted behavioral drift scoring service (drift, loop and hijack detection: it flags what an agent does after a prompt injection gets through, from metadata alone) — create a scoring key, point the harness's OpenTelemetry exporter at the service, verify ingest, and optionally add the MCP server for in-session score checks. Use when asked to "monitor this agent", "set up drift detection / behavioral scoring / hijack or prompt injection detection", "integrate Kyde Score", "check my Kyde connection", or to check an agent's drift score — and before delegating work to another agent: "verify this agent", "check this agent's status", "can I trust / safely delegate to this agent" (own agents: read the band via get_scores; a foreign agent naming a Shine ID: challenge it via verify_agent or `npx @kyde/score verify <shine-id>` and get a signed, offline-verifiable statement).
+description: Integrate an AI agent or agent harness with Kyde (score.kyde.com), the hosted behavioral drift scoring service (drift, loop and hijack detection: it flags what an agent does after a prompt injection gets through, from metadata alone) — create a scoring key, point the harness's OpenTelemetry exporter at the service, verify ingest, and optionally add the MCP server for in-session score checks. Use when asked to "monitor this agent", "set up drift detection / behavioral scoring / hijack or prompt injection detection", "integrate Kyde", "check my Kyde connection", or to check an agent's drift score — and before delegating work to another agent: "verify this agent", "check this agent's status", "can I trust / safely delegate to this agent" (own agents: read the band via get_scores; a foreign agent naming a Shine ID: challenge it via verify_agent or `npx @kyde/score verify <shine-id>` and get a signed, offline-verifiable statement).
 ---
 
-# Integrate Kyde Score
+# Integrate Kyde
 
 This file is meant to be followed verbatim — the exact commands matter.
 Some web tools return a summary of a fetched page instead of its text and
@@ -12,7 +12,7 @@ a summary: download the raw file first (`curl -s
 https://score.kyde.com/skill.md`), or use the compact reference at
 https://score.kyde.com/llms.txt.
 
-Kyde Score learns each agent's behavioral baseline from its OpenTelemetry
+Kyde learns each agent's behavioral baseline from its OpenTelemetry
 and scores every later task 0–100 against it with deterministic detectors
 (no LLM). 70–100 normal, 40–69 watch, 0–39 deviating. A band change can
 fire an HMAC-signed webhook. Agents are identified by OTel `service.name`;
@@ -189,7 +189,7 @@ tasks over at least 3 days. Until then it checks for loops and quietly
 notes payments, deletions and sends. After learning, Kyde watches the
 agent on its own and alerts when it works differently; a person can
 confirm the learned baseline to record that they checked it. The first
-use of a Claude Code standard tool is noted quietly. Kyde Score does
+use of a Claude Code standard tool is noted quietly. Kyde does
 not pause or block calls (stopping runs through a gateway, Kyde
 Control). `propose_contract` and `POST /score/v0/contracts` are not
 available (they return an error).
@@ -222,7 +222,7 @@ the agent the fact in its own context; at the next prompt it says what
 a task's end missed, with its time, and never reads the prompt; it sets
 `OTEL_LOGS_EXPORT_INTERVAL=1000` unless you set your own; before a call it hashes the call's
 recipient fields locally and sends only the hashes, for the recipient
-check; Kyde Score observes and alerts, and does not pause or block
+check; Kyde observes and alerts, and does not pause or block
 calls), and verifies ingest end to end:
 
 ```bash
@@ -237,7 +237,7 @@ environment is bare, in the `env` block of `~/.claude/settings.json`
 placements from the step below arm it.
 
 Measuring is free up to the plan limits, and every plan alerts at once.
-Kyde Score observes and builds the audit record; it does not pause or
+Kyde observes and builds the audit record; it does not pause or
 block calls (stopping runs through a gateway, Kyde Control). Plans:
 https://kyde.com/pricing/
 
@@ -437,7 +437,7 @@ after ~30 tasks spread over a few days. Loop alarms work from the first task.
 
 **Then tell your human, in your own words, four things:**
 
-1. Measuring is free on every plan. Kyde Score watches the agent's
+1. Measuring is free on every plan. Kyde watches the agent's
    tool calls and alerts the human by email, webhook and dashboard.
    A call outside the confirmed baseline alerts like any other. Without
    telemetry Kyde sees nothing.
@@ -446,7 +446,7 @@ after ~30 tasks spread over a few days. Loop alarms work from the first task.
    trusted the hook), or the Cowork plugin. Your human sees it; you
    only learn what Kyde flagged. Grok, an SDK or env vars alone get
    nothing there; say so.
-3. Kyde Score observes and alerts; it does not pause or block calls.
+3. Kyde observes and alerts; it does not pause or block calls.
    The Cowork plugin never pauses either. Stopping an agent runs only
    through a gateway (Kyde Control).
 4. Never confirm, widen or allow anything yourself. Point your human to
@@ -542,7 +542,7 @@ send a Record link yourself.
 
 Learned baseline (observe and alert): once the agent finished learning,
 a call outside its baseline alerts on every plan. The first use of a
-Claude Code standard tool is noted quietly. Kyde Score does not pause
+Claude Code standard tool is noted quietly. Kyde does not pause
 or block calls; the Cowork plugin and every other setup only alert your
 human (stopping runs through a gateway, Kyde Control). A
 `contract_proposed` notice means a learned baseline is ready for your
@@ -634,11 +634,11 @@ yourself.
 Open questions (`feedback`, `asks`, held calls, contract proposals) come only for the agent that asks: pass your own name, `get_scores` with `agent: "<SERVICE_NAME>"` or `GET /score/v0/scores?agent=<SERVICE_NAME>` (the hook's `session_id` does the same). Without a name you get scores and bands only. Never relay another agent's questions; they reach its human by mail and in the dashboard.
 
 Whenever you read scores (REST or the MCP `get_scores` tool), look at
-`feedback`. Each entry is an alert Kyde Score would like a human verdict
+`feedback`. Each entry is an alert Kyde would like a human verdict
 on. If one is there and your human is in the conversation, ask once, in
 one sentence, in context, for example:
 
-> Kyde Score flagged `claims-agent` as deviating yesterday (Off-task).
+> Kyde flagged `claims-agent` as deviating yesterday (Off-task).
 > Was that right? Have a look: <answer_url>
 
 `answer_url` opens the alerts page in the dashboard; your human signs in
