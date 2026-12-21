@@ -236,7 +236,7 @@ environment is bare, in the `env` block of `~/.claude/settings.json`
 (Claude Code does not pass that block on to hook processes) — so both
 placements from the step below arm it.
 
-Measuring is free up to the plan limits, and every plan alerts at once.
+The 14-day demo starts with the first live event, and every plan alerts at once.
 Kyde observes and builds the audit record; it does not pause or
 block calls (stopping runs through a gateway, Kyde Control). Plans:
 https://kyde.com/pricing/
@@ -437,7 +437,7 @@ after ~30 tasks spread over a few days. Loop alarms work from the first task.
 
 **Then tell your human, in your own words, four things:**
 
-1. Measuring is free on every plan. Kyde watches the agent's
+1. The demo lasts 14 days. Kyde watches the agent's
    tool calls and alerts the human by email, webhook and dashboard.
    A call outside the confirmed baseline alerts like any other. Without
    telemetry Kyde sees nothing.
@@ -520,7 +520,7 @@ entry carries a `notices` item of type `sample_alarm` (`sample: true`):
 an example of what an alarm will read like. NEVER relay the sample as a
 real alarm — real alarms carry an `alarm_id`.
 
-Every key starts on the free plan (`get_scores` carries `plan` at the
+New keys have a 14-day demo (`get_scores` carries `plan` at the
 top level). Every plan mails every alert at once. If an agent's entry
 carries a `notices` item of type `alert_held` (alerts from before
 0.13.0 that went without an email), tell your human they wait in the
@@ -652,8 +652,8 @@ goes into the next method version. Don't ask again about the same
 
 ## Facts worth relaying to the human
 
-- Free tier limits: 100k records/day and 60 ingest req/min per key,
-  5 services per key watched on Free, 30-day retention. Pro watches 20 for 90 days.
+- Demo limits: 100k records/day and 60 ingest req/min per key,
+  5 services per key watched during the demo, 30-day dashboard history. Pro watches 20 for 90 days.
   Team watches 25 or more for one year. Extra agents are stored as not watched.
 - Privacy: attributes pass a deny-by-default allowlist before storage;
   prompts and payload bodies are never stored.
