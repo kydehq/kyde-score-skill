@@ -454,6 +454,12 @@ after ~30 tasks spread over a few days. Loop alarms work from the first task.
 
 ## Step 3b — Learning first, then the baseline
 
+For an optional head start after setup, ask the person before importing
+past sessions. In the project folder run `npx @kyde/score import --source codex`
+or `npx @kyde/score import --source gemini`. Claude Code uses
+`npx @kyde/score import`. Choose only the source the person approved.
+Without a terminal, add `--import` only with their explicit consent.
+
 Kyde learns your normal work first: 30 tasks over at least 3 days.
 Until then it checks for loops and quietly notes payments, deletions
 and sends. After learning, Kyde watches the agent on its own and alerts
