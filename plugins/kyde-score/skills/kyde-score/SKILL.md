@@ -19,6 +19,14 @@ fire an HMAC-signed webhook. Agents are identified by OTel `service.name`;
 one key covers all agents under it. Canonical machine-readable reference:
 https://score.kyde.com/llms.txt
 
+## Optional check before setup
+
+Ask the person **before reading any sessions** whether to check Claude Code,
+Codex and Gemini CLI history in the current folder. Wait for an explicit yes.
+Only then run `npx @kyde/score check --yes` in that folder. Kyde reads on your
+machine, sends nothing. Report the counts only. This permission covers
+neither importing history nor setting up monitoring.
+
 ## Step 0 — Route yourself
 
 The agent reading this is usually the agent to integrate. Exactly one
