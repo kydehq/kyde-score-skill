@@ -2810,6 +2810,9 @@ def main(event_name, session_id="", tool_name="", tool_input=None, cwd="", call_
         if sid:
             _prune(cache, time.time())  # a new session: tidy old ones
     now = time.time()
+    demo_id = _kfp(key)
+    if state.get("demo_id") == demo_id and now < state.get("demo_until", 0):
+        return
     if event_name == "UserPromptSubmit" and not state.get("late_at"):
         return  # spec §1.5.1: only a message the last task's end missed
     if event_name in ("PostToolUse", "PostToolUseFailure"):
@@ -2841,6 +2844,10 @@ def main(event_name, session_id="", tool_name="", tool_input=None, cwd="", call_
         except Exception as exc:
             state["down_until"] = now + THROTTLE_S
             code = getattr(exc, "code", None)
+            if code == 410:
+                # A finished demo is not an outage. Discard cached intervention state.
+                save_state(state_file, {"demo_id": demo_id, "demo_until": now + THROTTLE_S})
+                return
             if code in (401, 403, 429) and not state.get("fail_told"):
                 # spec §1.5.7: once a session, to the person only
                 state["fail_told"] = True
@@ -3472,6 +3479,8 @@ def google_event(data, agy=False):
         state["turn"] = secrets.token_hex(16)
     turn = state.setdefault("turn", secrets.token_hex(16))
     now = time.time()
+    if now < state.get("demo_until", 0):
+        return {}
     if event in ("AfterTool", "PostToolUse", "BeforeModel"):
         body = _google_otlp(data, agy, sid, name, project, bool(fixed), turn)
         if body:
@@ -3490,7 +3499,14 @@ def google_event(data, agy=False):
     save_state(path, state)
     if os.environ.get("KYDE_HOOK_OFFLINE") == "1" and not os.environ.get("KYDE_HOOK_SCORES_FILE"):
         return {}
-    scores = _scores(endpoint, key, sid, "", name, project or "")
+    try:
+        scores = _scores(endpoint, key, sid, "", name, project or "")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 410:
+            state["demo_until"] = now + THROTTLE_S
+            save_state(path, state)
+            return {}
+        raise
     expected = name + ("/" + project if project else "")
     if scores.get("session_service_name") not in (None, "", expected):
         return {}

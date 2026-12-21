@@ -89,7 +89,7 @@ claim anything is set up.
      Scores start after about 30 tasks over a few days; until then the
      dashboard shows "learning".
    - What it cannot see (below), in one or two sentences.
-   - Measuring is free up to the plan limits. This plugin warns, it
+   - The 14-day demo starts with the first live event. This plugin warns, it
      never pauses a call. Never confirm or allow anything yourself:
      https://kyde.com/pricing/
    - If the key is in the key file, not the plugin setting: a new Cowork
